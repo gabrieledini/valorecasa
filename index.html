@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Valore case Viareggio</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--rt:#c8102e;--ink:#1a1a1a;--mut:#666;--bg:#fff;--line:#ddd}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink)}
+#map{position:absolute;inset:0 0 0 0}
+header{position:absolute;z-index:1000;top:8px;left:50px;right:8px;display:flex;gap:6px;flex-wrap:wrap}
+button,select,input{font:inherit;font-size:15px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:8px 10px;min-height:40px}
+button{cursor:pointer;box-shadow:0 1px 3px #0002}
+button.pri{background:var(--rt);color:#fff;border-color:var(--rt)}
+#msg{position:absolute;z-index:1000;top:60px;left:50%;transform:translateX(-50%);background:#000c;color:#fff;padding:6px 12px;border-radius:16px;font-size:13px;display:none;max-width:90%;text-align:center}
+#panel{position:absolute;z-index:1000;left:0;right:0;bottom:0;max-height:55%;overflow:auto;background:var(--bg);border-top:3px solid var(--rt);box-shadow:0 -2px 10px #0003;padding:10px 12px;display:none}
+#panel h2{margin:0 0 6px;font-size:16px;display:flex;justify-content:space-between;align-items:center}
+.b{border-bottom:1px solid var(--line);padding:8px 0}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0}
+.row label{font-size:13px;color:var(--mut)}
+.row input{width:90px;min-height:34px;padding:4px 8px}
+.val{font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+.tot{font-size:17px;margin-top:8px}
+small{color:var(--mut)}
+#dlg{position:absolute;z-index:1100;inset:0;background:#0006;display:none;align-items:center;justify-content:center;padding:12px}
+#dlg>div{background:#fff;border-radius:12px;padding:16px;max-width:520px;max-height:90%;overflow:auto}
+#dlg h3{margin-top:0}
+.x{border:0;box-shadow:none;background:none;font-size:20px;padding:0 6px;min-height:0}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<header>
+  <button class="pri" id="bLoad">Carica edifici</button>
+  <button id="bOmi">Dati OMI</button>
+  <select id="bBase"><option value="osm">Mappa</option><option value="sat">Satellite</option></select>
+</header>
+<div id="msg"></div>
+
+<div id="panel">
+  <h2><span>Edifici selezionati</span><span><button id="bClear">Svuota</button> <button class="x" id="bHide">×</button></span></h2>
+  <div class="row">
+    <label>Tipologia OMI</label><select id="tip"></select>
+    <label>Stato</label><select id="stato"><option>NORMALE</option><option>OTTIMO</option><option>SCADENTE</option></select>
+  </div>
+  <div id="list"></div>
+  <div class="tot" id="tot"></div>
+  <small>Superficie = impronta × piani (lorda, approssimata). Le quotazioni OMI sono indicative e non sostituiscono una stima.</small>
+</div>
+
+<div id="dlg"><div>
+  <h3>Importa dati OMI</h3>
+  <p>Dall'area riservata dell'Agenzia delle Entrate (Fisconline/SPID) → <b>Forniture dati OMI</b>:</p>
+  <ol>
+    <li><b>Quotazioni immobiliari</b> → file <code>…VALORI.csv</code> (provincia LU o comune Viareggio)</li>
+    <li><b>Perimetri di zona</b> → file <code>.kml</code> del comune di Viareggio</li>
+  </ol>
+  <p><input type="file" id="fOmi" multiple accept=".csv,.kml,.txt"></p>
+  <p id="omiStat"><small>Nessun dato caricato.</small></p>
+  <p><small>Senza dati OMI puoi inserire a mano il valore €/m² per ogni edificio. Consultazione pubblica:
+  <a href="https://www1.agenziaentrate.gov.it/servizi/geopoi_omi/index.htm" target="_blank" rel="noopener">GEOPOI OMI</a></small></p>
+  <p><label><input type="checkbox" id="showZones" checked> Mostra zone OMI sulla mappa</label></p>
+  <button id="bOmiReset">Cancella dati OMI</button> <button class="pri" id="bDlgClose">Chiudi</button>
+</div></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = n => Math.round(n).toLocaleString('it-IT');
+const msg = (t, ms = 2500) => { const m = $('msg'); m.textContent = t; m.style.display = t ? 'block' : 'none'; clearTimeout(msg.t); if (t && ms) msg.t = setTimeout(() => m.style.display = 'none', ms); };
+const store = { get(k){ try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }, set(k,v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
+
+// ---------- Mappa ----------
+const map = L.map('map', { zoomControl: true }).setView([43.8710, 10.2510], 17);
+const bases = {
+  osm: L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 20, maxNativeZoom: 19, attribution: '© OpenStreetMap' }),
+  sat: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 20, maxNativeZoom: 19, attribution: 'Esri World Imagery' })
+};
+bases.osm.addTo(map);
+$('bBase').onchange = e => { Object.values(bases).forEach(l => map.removeLayer(l)); bases[e.target.value].addTo(map); };
+
+const zoneLayer = L.layerGroup().addTo(map);
+const bldLayer = L.layerGroup().addTo(map);
+const STY = { color: '#555', weight: 1, fillColor: '#f2b705', fillOpacity: .25 };
+const SEL = { color: '#c8102e', weight: 2.5, fillColor: '#c8102e', fillOpacity: .5 };
+
+// ---------- Geometria ----------
+const R = 6378137, rad = d => d * Math.PI / 180;
+function ringArea(ll) { // m², area geodetica (eccesso sferico)
+  let a = 0;
+  for (let i = 0; i < ll.length; i++) {
+    const p1 = ll[i], p2 = ll[(i + 1) % ll.length];
+    a += rad(p2[1] - p1[1]) * (2 + Math.sin(rad(p1[0])) + Math.sin(rad(p2[0])));
+  }
+  return Math.abs(a * R * R / 2);
+}
+function inRing(pt, ring) { // pt [lat,lng], ring [[lat,lng]]
+  let ins = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [yi, xi] = ring[i], [yj, xj] = ring[j];
+    if ((yi > pt[0]) !== (yj > pt[0]) && pt[1] < (xj - xi) * (pt[0] - yi) / (yj - yi) + xi) ins = !ins;
+  }
+  return ins;
+}
+const centroid = ring => { let la = 0, lo = 0; ring.forEach(p => { la += p[0]; lo += p[1]; }); return [la / ring.length, lo / ring.length]; };
+
+// ---------- Edifici da OpenStreetMap (Overpass) ----------
+const buildings = new Map(); // id -> {id, outer, holes, tags, layer, area}
+const selected = new Map();  // id -> {piani, eurM2}
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter', 'https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
+
+async function loadBuildings() {
+  if (map.getZoom() < 16) { msg('Avvicinati (zoom ≥ 16) per caricare gli edifici'); return; }
+  const b = map.getBounds();
+  const bbox = [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()].map(v => v.toFixed(6)).join(',');
+  const q = `[out:json][timeout:25];(way["building"](${bbox});relation["building"]["type"="multipolygon"](${bbox}););out geom;`;
+  msg('Caricamento edifici…', 0);
+  for (const url of OVERPASS) {
+    try {
+      const r = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(q) });
+      if (!r.ok) throw new Error(r.status);
+      const j = await r.json();
+      let n = 0;
+      for (const el of j.elements) {
+        const id = el.type[0] + el.id;
+        if (buildings.has(id)) continue;
+        let outer, holes = [];
+        if (el.type === 'way' && el.geometry) outer = el.geometry.map(p => [p.lat, p.lon]);
+        else if (el.members) {
+          const ow = el.members.filter(m => m.role === 'outer' && m.geometry);
+          if (!ow.length) continue;
+          outer = ow[0].geometry.map(p => [p.lat, p.lon]);
+          holes = el.members.filter(m => m.role === 'inner' && m.geometry).map(m => m.geometry.map(p => [p.lat, p.lon]));
+        }
+        if (!outer || outer.length < 3) continue;
+        addBuilding({ id, outer, holes, tags: el.tags || {} }); n++;
+      }
+      msg(`${n} nuovi edifici (${buildings.size} totali)`);
+      return;
+    } catch (e) { console.warn(url, e); }
+  }
+  msg('Errore nel caricamento da Overpass, riprova tra poco');
+}
+
+function addBuilding(bd) {
+  bd.area = Math.max(0, ringArea(bd.outer) - bd.holes.reduce((s, h) => s + ringArea(h), 0));
+  bd.layer = L.polygon([bd.outer, ...bd.holes], STY).addTo(bldLayer);
+  bd.layer.on('click', ev => { L.DomEvent.stopPropagation(ev); toggle(bd.id); });
+  buildings.set(bd.id, bd);
+}
+
+function toggle(id) {
+  const bd = buildings.get(id);
+  if (selected.has(id)) { selected.delete(id); bd.layer.setStyle(STY); }
+  else {
+    const lv = parseFloat(bd.tags['building:levels']);
+    selected.set(id, { piani: lv > 0 ? lv : 2, pianiOSM: lv > 0, eurM2: null });
+    bd.layer.setStyle(SEL);
+  }
+  render();
+}
+
+// ---------- Dati OMI ----------
+let omi = store.get('omi') || { zones: [], vals: [] }; // zones: [{key, name, rings}], vals: righe CSV
+let showZones = store.get('omiShow') ?? true;
+$('showZones').checked = showZones;
+
+function parseCSV(txt) {
+  const lines = txt.split(/\r?\n/);
+  const hi = lines.findIndex(l => /compr_min/i.test(l));
+  if (hi < 0) return [];
+  const sep = lines[hi].includes(';') ? ';' : ',';
+  const H = lines[hi].split(sep).map(h => h.trim());
+  const out = [];
+  for (const l of lines.slice(hi + 1)) {
+    if (!l.trim()) continue;
+    const c = l.split(sep), o = {};
+    H.forEach((h, i) => o[h] = (c[i] ?? '').trim());
+    const num = s => parseFloat(String(s).replace(/\./g, '').replace(',', '.'));
+    out.push({
+      comune: o.Comune_descrizione || '', zona: o.Zona || '', link: o.LinkZona || '',
+      tip: (o.Descr_Tipologia || '').replace(/\*$/, '').trim(), stato: (o.Stato || '').toUpperCase(),
+      min: num(o.Compr_min), max: num(o.Compr_max)
+    });
+  }
+  return out.filter(r => r.max > 0);
+}
+
+function parseKML(txt) {
+  const doc = new DOMParser().parseFromString(txt, 'text/xml');
+  const out = [];
+  for (const pm of doc.getElementsByTagName('Placemark')) {
+    const name = pm.getElementsByTagName('name')[0]?.textContent.trim() || '';
+    const all = pm.textContent.replace(/[-\d.]+,[-\d.]+(,[-\d.]+)?/g, ' ');
+    const rings = [];
+    for (const poly of pm.getElementsByTagName('Polygon')) {
+      const ob = poly.getElementsByTagName('outerBoundaryIs')[0] || poly;
+      const co = ob.getElementsByTagName('coordinates')[0];
+      if (!co) continue;
+      const ring = co.textContent.trim().split(/\s+/).map(s => s.split(',').map(Number)).filter(p => p.length >= 2 && !isNaN(p[1])).map(p => [p[1], p[0]]);
+      if (ring.length > 2) rings.push(ring);
+    }
+    if (rings.length) out.push({ name, text: all.replace(/\s+/g, ' ').slice(0, 400), rings });
+  }
+  return out;
+}
+
+function zoneKey(z) { // collega il poligono KML alla zona del CSV
+  const links = new Set(omi.vals.map(v => v.link));
+  const tok = (z.name + ' ' + z.text).match(/[A-Z]{2}\d{6,10}/g) || [];
+  const l = tok.find(t => links.has(t));
+  if (l) return { link: l };
+  const zc = (z.name + ' ' + z.text).match(/\b([BCDER]\d{1,2})\b/);
+  return zc ? { zona: zc[1] } : {};
+}
+
+function drawZones() {
+  zoneLayer.clearLayers();
+  if (!showZones) return;
+  omi.zones.forEach(z => {
+    const k = zoneKey(z);
+    L.polygon(z.rings, { color: '#1d4e89', weight: 1.5, dashArray: '4 4', fill: true, fillOpacity: .04, interactive: false }).addTo(zoneLayer)
+      .bindTooltip(esc(k.zona || z.name), { permanent: false });
+  });
+}
+
+function zoneAt(pt) {
+  for (const z of omi.zones) if (z.rings.some(r => inRing(pt, r))) return { z, k: zoneKey(z) };
+  return null;
+}
+
+function quotes(pt) {
+  const hit = zoneAt(pt);
+  if (!hit) return null;
+  const tip = $('tip').value, stato = $('stato').value;
+  const rows = omi.vals.filter(v => (hit.k.link ? v.link === hit.k.link : (v.zona === hit.k.zona && /VIAREGGIO/i.test(v.comune))) && v.tip === tip);
+  const r = rows.find(v => v.stato === stato) || rows[0];
+  return { zona: hit.k.zona || rows[0]?.zona || hit.z.name, r };
+}
+
+function fillTip() {
+  const tips = [...new Set(omi.vals.filter(v => /VIAREGGIO/i.test(v.comune) || !v.comune).map(v => v.tip))].sort();
+  const cur = $('tip').value || store.get('tip') || 'Abitazioni civili';
+  $('tip').innerHTML = (tips.length ? tips : ['Abitazioni civili']).map(t => `<option${t === cur ? ' selected' : ''}>${esc(t)}</option>`).join('');
+}
+
+function omiStatus() {
+  const nZ = omi.zones.length, nV = omi.vals.length;
+  $('omiStat').innerHTML = nZ || nV ? `<b>${nZ}</b> zone (KML) · <b>${nV}</b> quotazioni (CSV)` : '<small>Nessun dato caricato.</small>';
+}
+
+$('fOmi').onchange = async e => {
+  for (const f of e.target.files) {
+    const t = await f.text();
+    if (/<kml|<Placemark/i.test(t)) omi.zones = parseKML(t);
+    else { const v = parseCSV(t); if (v.length) omi.vals = v; }
+  }
+  store.set('omi', omi); omiStatus(); fillTip(); drawZones(); render();
+  e.target.value = '';
+};
+$('bOmiReset').onclick = () => { omi = { zones: [], vals: [] }; store.set('omi', omi); omiStatus(); fillTip(); drawZones(); render(); };
+$('showZones').onchange = e => { showZones = e.target.checked; store.set('omiShow', showZones); drawZones(); };
+$('bOmi').onclick = () => $('dlg').style.display = 'flex';
+$('bDlgClose').onclick = () => $('dlg').style.display = 'none';
+$('tip').onchange = () => { store.set('tip', $('tip').value); render(); };
+$('stato').onchange = render;
+
+// ---------- Pannello ----------
+function render() {
+  const p = $('panel');
+  if (!selected.size) { p.style.display = 'none'; return; }
+  p.style.display = 'block';
+  let totMin = 0, totMax = 0, totSup = 0, html = '';
+  for (const [id, s] of selected) {
+    const bd = buildings.get(id), c = centroid(bd.outer);
+    const q = omi.zones.length ? quotes(c) : null;
+    const sup = bd.area * s.piani;
+    const vmin = s.eurM2 ?? q?.r?.min, vmax = s.eurM2 ?? q?.r?.max;
+    totSup += sup;
+    if (vmin) { totMin += sup * vmin; totMax += sup * vmax; }
+    const addr = [bd.tags['addr:street'], bd.tags['addr:housenumber']].filter(Boolean).join(' ') || bd.tags.name || 'Edificio ' + id;
+    html += `<div class="b" data-id="${esc(id)}">
+      <b>${esc(addr)}</b> <small>${esc(bd.tags.building !== 'yes' ? bd.tags.building : '')}</small>
+      <div class="row"><span>Impronta <span class="val">${fmt(bd.area)} m²</span></span>
+        <label>Piani</label><input type="number" min="1" step="1" inputmode="numeric" data-f="piani" value="${s.piani}">
+        ${s.pianiOSM ? '<small>(da OSM)</small>' : ''}</div>
+      <div class="row"><span>Superficie <span class="val">${fmt(sup)} m²</span></span>
+        <label>€/m²</label><input type="number" min="0" step="50" inputmode="numeric" data-f="eurM2" placeholder="${q?.r ? 'OMI' : 'manuale'}" value="${s.eurM2 ?? ''}"></div>
+      <div class="row">${q ? `Zona OMI <b>${esc(q.zona)}</b>: ` + (q.r ? `<span class="val">${fmt(q.r.min)}–${fmt(q.r.max)} €/m²</span> <small>${esc(q.r.stato.toLowerCase())}</small>` : '<small>nessuna quotazione per questa tipologia</small>') : omi.zones.length ? '<small>fuori dalle zone OMI caricate</small>' : '<small>carica i dati OMI o inserisci €/m²</small>'}</div>
+      ${vmin ? `<div class="row">Valore stimato <span class="val">${vmin === vmax ? fmt(sup * vmin) : fmt(sup * vmin) + ' – ' + fmt(sup * vmax)} €</span></div>` : ''}
+    </div>`;
+  }
+  $('list').innerHTML = html;
+  $('tot').innerHTML = selected.size > 1 || totMin ? `Totale ${selected.size} edifici · <span class="val">${fmt(totSup)} m²</span>` + (totMin ? ` · <span class="val">${totMin === totMax ? fmt(totMin) : fmt(totMin) + ' – ' + fmt(totMax)} €</span>` : '') : '';
+}
+
+$('list').addEventListener('change', e => {
+  const f = e.target.dataset.f; if (!f) return;
+  const id = e.target.closest('.b').dataset.id, s = selected.get(id);
+  const v = parseFloat(e.target.value);
+  if (f === 'piani') { s.piani = v > 0 ? v : 1; s.pianiOSM = false; }
+  else s.eurM2 = v > 0 ? v : null;
+  render();
+});
+$('bClear').onclick = () => { for (const id of selected.keys()) buildings.get(id).layer.setStyle(STY); selected.clear(); render(); };
+$('bHide').onclick = () => $('panel').style.display = 'none';
+$('bLoad').onclick = loadBuildings;
+
+let autoT;
+map.on('moveend', () => { clearTimeout(autoT); if (map.getZoom() >= 17) autoT = setTimeout(loadBuildings, 600); });
+
+omiStatus(); fillTip(); drawZones();
+loadBuildings();
+}
+</script>
+</body>
+</html>
